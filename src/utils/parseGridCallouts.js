@@ -1,3 +1,13 @@
+import {
+  escapeAmpersands,
+  formatGpcCallout,
+  normalizeWlNumber,
+  stripFntTags,
+  toUpperCasePreservingMarkup,
+} from "./calloutFormatting";
+
+const BODY_MARKER_REGEX = /^(?:(?:RM|IN|TX|GPS)\s*:|\*)/i;
+
 const parseGridCallouts = (rows, formatMultiline) => {
   if (typeof formatMultiline !== "function") {
     throw new Error("formatMultiline must be passed into parseGridCallouts");
@@ -11,132 +21,197 @@ const parseGridCallouts = (rows, formatMultiline) => {
     const colB = rows[i]?.[1]; // Callout text (Column B)
     const colC = rows[i]?.[2]; // Note to Tech → hText
 
-
-    if (!colB) continue;
-
-    const wlNumber = colA?.toString().trim() || `ROW_${i + 1}`;
-    const raw = colB.toString().replace(/\r/g, "");
-    const noteToTech = colC?.toString().trim();
-
-    // -------------------------------
-    // SPLIT POLE TAG (pre-RM) + BODY
-    // -------------------------------
-    const rmIndex = raw.toUpperCase().indexOf("RM:");
-
-    let poleTag = "";
-    let bodyText = raw;
-
-    if (rmIndex !== -1) {
-      poleTag = raw.slice(0, rmIndex);
-      bodyText = raw.slice(rmIndex);
+    if (colB === undefined || colB === null || !colB.toString().trim()) {
+      continue;
     }
 
-    // Clean poleTag into single readable line
-    poleTag = poleTag
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .join(" ");
+    const rawWlNumber = colA?.toString().trim() || "";
+    const raw = stripFntTags(colB.toString().replace(/\r/g, ""));
+    const noteToTech = colC?.toString().trim() || "";
 
     // -------------------------------
-    // SPLIT BODY INTO LINES
+    // SPLIT HEADER (pre-body) + BODY
     // -------------------------------
-    const lines = bodyText
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
+    const rawLines = raw.split("\n");
+    const firstBodyIndex = rawLines.findIndex((line) =>
+      BODY_MARKER_REGEX.test(line.trim())
+    );
 
+    let headerRawLines = [];
+    let bodyLines = [];
+
+    if (firstBodyIndex !== -1) {
+      headerRawLines = rawLines.slice(0, firstBodyIndex);
+      bodyLines = rawLines.slice(firstBodyIndex);
+    } else {
+      // No explicit RM:/IN:/TX:/GPS:/* marker: treat first non-empty block as header
+      const firstNonEmpty = rawLines.findIndex((line) => line.trim() !== "");
+      if (firstNonEmpty !== -1) {
+        let headerEnd = rawLines.length;
+        for (let idx = firstNonEmpty; idx < rawLines.length; idx++) {
+          if (rawLines[idx].trim() === "") {
+            headerEnd = idx;
+            break;
+          }
+        }
+        headerRawLines = rawLines.slice(firstNonEmpty, headerEnd);
+        bodyLines = rawLines.slice(headerEnd);
+      }
+    }
+
+    const headerLines = headerRawLines.map((l) => l.trim()).filter(Boolean);
+
+    // -------------------------------
+    // PARSE BODY SECTIONS
+    // -------------------------------
     let rm = "";
     let install = "";
     let tx = "";
+    const gpsLines = [];
     const notes = [];
 
-    // -------------------------------
-    // PARSE SECTIONS
-    // -------------------------------
-    for (const line of lines) {
-      const upper = line.toUpperCase();
+    let currentSection = null;
+    let pendingBlankInNotes = false;
 
-      if (upper.startsWith("RM:")) {
-        rm = line.replace(/^RM:\s*/i, "").trim();
-      } else if (upper.startsWith("IN:")) {
-        install = line.replace(/^IN:\s*/i, "").trim();
-      } else if (upper.startsWith("TX:")) {
-        tx = line.replace(/^TX:\s*/i, "").trim();
-      } else if (line.startsWith("*")) {
-        notes.push(line);
-      } else {
-        // continuation lines
-        if (tx) {
-          tx += "\n" + line;
-        } else if (install) {
-          install += "\n" + line;
-        } else if (rm) {
-          rm += "\n" + line;
-        } else {
-          notes.push(line);
+    for (const rawLine of bodyLines) {
+      const line = rawLine.trim();
+
+      if (!line) {
+        if (currentSection === "NOTES" && notes.length > 0) {
+          pendingBlankInNotes = true;
+        } else if (
+          (currentSection === "RM" && rm) ||
+          (currentSection === "IN" && install) ||
+          (currentSection === "TX" && tx) ||
+          (currentSection === "GPS" && gpsLines.length > 0)
+        ) {
+          currentSection = null;
         }
+        continue;
+      }
+
+      if (/^RM\s*:/i.test(line)) {
+        const rest = line.replace(/^RM\s*:\s*/i, "").trim();
+        currentSection = "RM";
+        if (rest) {
+          rm = rm ? `${rm}\n${rest}` : rest;
+        }
+      } else if (/^IN\s*:/i.test(line)) {
+        const rest = line.replace(/^IN\s*:\s*/i, "").trim();
+        currentSection = "IN";
+        if (rest) {
+          install = install ? `${install}\n${rest}` : rest;
+        }
+      } else if (/^TX\s*:/i.test(line)) {
+        const rest = line.replace(/^TX\s*:\s*/i, "").trim();
+        currentSection = "TX";
+        if (rest) {
+          tx = tx ? `${tx}\n${rest}` : rest;
+        }
+      } else if (/^GPS\s*:/i.test(line)) {
+        currentSection = "GPS";
+        gpsLines.push(line);
+      } else if (line.startsWith("*")) {
+        if (pendingBlankInNotes && notes.length > 0) {
+          notes.push("");
+        }
+        pendingBlankInNotes = false;
+        currentSection = "NOTES";
+        notes.push(line);
+      } else if (currentSection === "RM") {
+        rm = rm ? `${rm}\n${line}` : line;
+      } else if (currentSection === "IN") {
+        install = install ? `${install}\n${line}` : line;
+      } else if (currentSection === "TX") {
+        tx = tx ? `${tx}\n${line}` : line;
+      } else if (currentSection === "GPS") {
+        gpsLines.push(line);
+      } else {
+        if (pendingBlankInNotes && notes.length > 0) {
+          notes.push("");
+        }
+        pendingBlankInNotes = false;
+        currentSection = "NOTES";
+        notes.push(line);
       }
     }
 
     // -------------------------------
-    // BUILD OUTPUT
+    // BUILD FORMATTED BODY
     // -------------------------------
-    const callouts = [];
-    const formattedOutput = [];
+    const workLines = [];
 
-    // WL header
-    formattedOutput.push(`WL ${wlNumber}`);
-
-    // (NO MORE PRETEXT OUTPUT HERE)
-
-    // RM
     if (rm) {
-      const rmLines = formatMultiline("RM", rm, "        ");
-      callouts.push(...rmLines);
-      formattedOutput.push(...rmLines);
+      workLines.push(...formatMultiline("RM", rm, "        "));
     }
 
-    // IN
     if (install) {
-      const inLines = formatMultiline("IN", install, "      ");
-      callouts.push(...inLines);
-      formattedOutput.push(...inLines);
+      workLines.push(...formatMultiline("IN", install, "      "));
     }
 
-    // TX
     if (tx) {
-      const txLines = formatMultiline("TX", tx, "       ");
-      callouts.push(...txLines);
-      formattedOutput.push(...txLines);
+      workLines.push(...formatMultiline("TX", tx, "       "));
     }
 
-    // NOTES
-    if (notes.length) {
-      formattedOutput.push("");
-      callouts.push("");
+    const formattedNotes = notes.map((note) => {
+      if (note === "") return "";
+      return note.startsWith("*") ? note : `*${note}`;
+    });
 
-      for (const note of notes) {
-        const formattedNote = note.startsWith("*") ? note : `*${note}`;
-        callouts.push(formattedNote);
-        formattedOutput.push(formattedNote);
-      }
+    while (formattedNotes.length > 0 && formattedNotes[0] === "") {
+      formattedNotes.shift();
+    }
+    while (
+      formattedNotes.length > 0 &&
+      formattedNotes[formattedNotes.length - 1] === ""
+    ) {
+      formattedNotes.pop();
     }
 
-    formattedOutput.push("");
+    const bodySections = [
+      workLines.join("\n"),
+      gpsLines.join("\n"),
+      formattedNotes.join("\n"),
+    ].filter(Boolean);
 
-    outputLines.push(...formattedOutput);
+    const rawBodyText = bodySections.join("\n\n");
+    const formattedBodyText = rawBodyText
+      ? escapeAmpersands(toUpperCasePreservingMarkup(rawBodyText))
+      : "";
+
+    const formattedCallout = formatGpcCallout({
+      wlNumber: rawWlNumber,
+      headerLines,
+      bodyText: rawBodyText,
+    });
+
+    const headerWlLine = headerLines.find((line) =>
+      /^WL(?:\s*#?\s*\d|[\s#-]+\S)/i.test(line)
+    );
+    const displayWlNumber =
+      normalizeWlNumber(rawWlNumber || headerWlLine) || `ROW_${i + 1}`;
+
+    outputLines.push(formattedCallout, "");
 
     structured.push({
-      poleCount: wlNumber,
-      poleTag: poleTag || "",
-      constructionNotes: [rm, install, tx, notes.join("\n")]
+      rowIndex: i,
+      rawWlNumber,
+      poleCount: displayWlNumber,
+      poleTag: headerLines.join("\n"),
+      constructionNotes: [
+        rm,
+        install,
+        tx,
+        gpsLines.join("\n"),
+        notes.filter(Boolean).join("\n"),
+      ]
         .filter(Boolean)
         .join(", "),
-      constructionNotesFormatted: callouts.join("\n"),
+      constructionNotesFormatted: formattedBodyText,
+      formattedCallout,
       njunsNumber: "",
       gText: "",
-      hText: noteToTech|| "",
+      hText: noteToTech,
     });
   }
 
