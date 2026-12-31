@@ -1,10 +1,33 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
-import { faSun, faMoon } from "@fortawesome/free-solid-svg-icons";
+import { faSun, faMoon, faDownload } from "@fortawesome/free-solid-svg-icons";
 import * as XLSX from "xlsx";
 import parseExcelJobSummary from "./utils/parseExcelJobSummary";
 import ExcelJobSummaryDisplay from "./components/ExcelJobSummaryDisplay";
 import parseGridCallouts from "./utils/parseGridCallouts";
+import {
+  formatGpcCallout,
+  formatLocCallout,
+  normalizeWlNumber,
+  toUpperCasePreservingMarkup,
+} from "./utils/calloutFormatting";
+import {
+  buildFormattedWorkbook,
+  downloadFormattedWorkbook,
+  getFormattedFilename,
+} from "./utils/exportFormattedExcel";
+
+function readFileAsArrayBuffer(file) {
+  if (typeof file.arrayBuffer === "function") {
+    return file.arrayBuffer();
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsArrayBuffer(file);
+  });
+}
 
 function calculatePoleStats(parsedData) {
   let totalPoles = 0;
@@ -66,6 +89,9 @@ function App() {
   const [excelJobSummary, setExcelJobSummary] = useState(null);
   const [isGPC, setIsGPC] = useState(false);
   const [isGrid, setIsGrid] = useState(false);
+  const [excelWorkbookBuffer, setExcelWorkbookBuffer] = useState(null);
+  const [uploadedFileName, setUploadedFileName] = useState("");
+  const fileInputRef = useRef(null);
 
   // Function to toggle dark mode
   const handleToggleDarkMode = () => {
@@ -143,25 +169,23 @@ function App() {
     });
   }
 
-  const handleDrop = async (
-    event,
-    setParsedData,
-    setIsJsonUploaded,
-    setErrorMessage,
-    setJobNumber,
-    setExcelOutput,
-    setParsedExcelData
-  ) => {
-    event.preventDefault();
-    const file = event.dataTransfer.files[0];
+  const processFile = async (file) => {
+    if (!file) return;
+    setErrorMessage("");
     const fileName = file.name;
-    const isJson = file && file.type === "application/json";
+    const lowerName = fileName.toLowerCase();
+    const isJson =
+      file.type === "application/json" || lowerName.endsWith(".json");
     const isExcel =
-      fileName.endsWith(".xlsx") ||
-      fileName.endsWith(".xls") ||
-      fileName.endsWith(".csv");
+      lowerName.endsWith(".xlsx") ||
+      lowerName.endsWith(".xls") ||
+      lowerName.endsWith(".csv");
 
     if (isJson) {
+      setExcelOutput("");
+      setParsedExcelData([]);
+      setExcelWorkbookBuffer(null);
+      setUploadedFileName(fileName);
       const reader = new FileReader();
       reader.onload = (e) => {
         try {
@@ -326,20 +350,20 @@ function App() {
       };
       reader.readAsText(file);
     } else if (isExcel) {
-      const data = await file.arrayBuffer();
+      setIsJsonUploaded(false);
+      setParsedData([]);
+      setJobNumber("");
+      const data = await readFileAsArrayBuffer(file);
+      setExcelWorkbookBuffer(data.slice(0));
+      setUploadedFileName(fileName);
       const workbook = XLSX.read(data, { type: "array" });
       const sheet = workbook.Sheets[workbook.SheetNames[0]];
       const rows = XLSX.utils.sheet_to_json(sheet, { header: 1 });
       //Flags to determine which job type
-      const gpcFlag = (sheet.H1?.v || sheet.I1?.v || "")
-        .toString()
-        .toUpperCase()
-        .includes("GPC");
+      const headerFlagText = `${sheet.H1?.v || ""} ${sheet.I1?.v || ""}`.toUpperCase();
+      const gpcFlag = headerFlagText.includes("GPC");
       setIsGPC(gpcFlag);
-      const gridFlag = (sheet.H1?.v || sheet.I1?.v || "")
-        .toString()
-        .toUpperCase()
-        .includes("GRID");
+      const gridFlag = headerFlagText.includes("GRID");
       setIsGrid(gridFlag);
       // const calloutSheet =
       //   workbook.Sheets["Callout Template"] || workbook.Sheets["Sheet1"];
@@ -358,15 +382,14 @@ function App() {
       //     row["Spec"] ||
       //     "",
       // }));
-if (gridFlag) {
-  const { structured, output } = parseGridCallouts(rows, formatMultiline);
+      if (gridFlag) {
+        const { structured, output } = parseGridCallouts(rows, formatMultiline);
 
-  setParsedExcelData(structured);
-  setExcelOutput(output);
-  setIsGPC(true); // Ensures GRID output matches GPC formatting
-  return;
-
-    };
+        setParsedExcelData(structured);
+        setExcelOutput(output);
+        setIsGPC(true); // Ensures GRID output matches GPC formatting
+        return;
+      }
 
       // const boreSheet = workbook.Sheets["Bore"];
       // const boreData = {
@@ -430,7 +453,6 @@ if (gridFlag) {
         if (!location || !hasContent) continue;
 
         let callouts = [];
-        let outputLines = [];
 
         let displayTag = "";
         let trimmedTag = tag?.trim() || "";
@@ -443,41 +465,25 @@ if (gridFlag) {
           displayTag = trimmedTag; // this could still be empty or "INSTALL T# 123" etc.
         }
 
-        if (isGPC || isGrid) {
-          outputLines.push(`**WL ${location}**`);
-        } else {
-          outputLines.push(
-            `LOC ${location}${displayTag.trim() ? ` - ${displayTag}` : ""}`
-          );
-        }
-        if (isGPC || isGrid) {
-          outputLines.push(""); // Blank line between WL and notes
-        }
-        // outputLines.push(
-        //   // `LOC ${location}${displayTag.trim() ? ` - ${displayTag}` : ""}`
-        // );
-
         // Add LOC line with or without tag based on content
 
         if (rm) {
           const rmLines = formatMultiline("RM", rm, "        ");
           callouts.push(...rmLines);
-          outputLines.push(...rmLines);
         }
         if (install) {
           const inLines = formatMultiline("IN", install, "      ");
           callouts.push(...inLines);
-          outputLines.push(...inLines);
         }
         if (tx) {
           const txLines = formatMultiline("TX", tx, "       ");
           callouts.push(...txLines);
-          outputLines.push(...txLines);
         }
 
         if (note) {
-          callouts.push(""); // ➕ Add blank line before notes
-          outputLines.push(""); // ➕ Add blank line before notes
+          if (callouts.length > 0) {
+            callouts.push(""); // ➕ Add blank line before notes
+          }
           const noteLines = note.replace(/\r/g, "").split("\n");
 
           noteLines.forEach((line) => {
@@ -486,7 +492,6 @@ if (gridFlag) {
             if (!trimmed) {
               // Preserve intentional blank lines
               callouts.push("");
-              outputLines.push("");
               return;
             }
 
@@ -494,18 +499,32 @@ if (gridFlag) {
               ? trimmed
               : `*${trimmed}`;
             callouts.push(formattedLine);
-            outputLines.push(formattedLine);
           });
         }
 
-        outputLines.push(""); // Blank line for spacing
-        lines.push(...outputLines); // Add this location's formatted output to final list
+        const bodyText = callouts.join("\n");
+        const formattedCallout = gpcFlag
+          ? formatGpcCallout({
+              wlNumber: location,
+              headerLines: displayTag ? [displayTag] : [],
+              bodyText,
+            })
+          : formatLocCallout({
+              poleCount: location,
+              poleTag: displayTag,
+              bodyText,
+            });
+
+        lines.push(formattedCallout, ""); // Add this location's formatted output to final list
 
         structured.push({
-          poleCount: location,
+          rowIndex: i,
+          rawWlNumber: location,
+          poleCount: gpcFlag ? normalizeWlNumber(location) : location,
           poleTag: displayTag,
           constructionNotes: [rm, install, tx, note].filter(Boolean).join(", "),
-          constructionNotesFormatted: callouts.join("\n"),
+          constructionNotesFormatted: bodyText,
+          formattedCallout,
           njunsNumber: matchedNjuns,
           gText: toCrew,
           hText: toGis,
@@ -516,8 +535,31 @@ if (gridFlag) {
     }
   };
 
+  const handleDrop = async (event) => {
+    event.preventDefault();
+    const file = event.dataTransfer.files[0];
+    await processFile(file);
+  };
+
+  const handleFileChange = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    await processFile(file);
+  };
+
+  const handleDownloadExcel = () => {
+    const workbook = buildFormattedWorkbook({
+      originalBuffer: excelWorkbookBuffer,
+      parsedExcelData,
+      isGrid,
+      isGPC,
+    });
+    const filename = getFormattedFilename(uploadedFileName);
+    downloadFormattedWorkbook(workbook, filename);
+  };
+
   const handleCopy = (text, index) => {
-    const capitalizedText = text.toUpperCase();
+    const capitalizedText = toUpperCasePreservingMarkup(text);
     navigator.clipboard.writeText(capitalizedText);
 
     if (index >= 0) {
@@ -622,6 +664,14 @@ if (gridFlag) {
           darkMode ? "bg-custom-dark" : "bg-gray-100"
         }`}
       >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".json,.xlsx,.xls,.csv"
+          onChange={handleFileChange}
+          className="hidden"
+          aria-label="Upload JSON or Excel file"
+        />
         {errorMessage && (
           <div
             className={`mb-4 p-4 border rounded ${
@@ -737,7 +787,30 @@ if (gridFlag) {
               {excelJobSummary && !isGPC && (
                 <ExcelJobSummaryDisplay summary={excelJobSummary} />
               )}
-              <h3 className="text-lg font-semibold mb-4">Excel Callouts:</h3>
+              <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
+                <h3 className="text-lg font-semibold">Excel Callouts:</h3>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={handleDownloadExcel}
+                    className="py-2 px-4 rounded bg-slate-600 text-white hover:bg-slate-700 focus:outline-none inline-flex items-center gap-2"
+                  >
+                    <FontAwesomeIcon icon={faDownload} />
+                    <span>Download Formatted Spreadsheet</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className={`py-2 px-4 rounded ${
+                      darkMode
+                        ? "bg-gray-700 hover:bg-gray-600 text-white"
+                        : "bg-gray-200 hover:bg-gray-300 text-gray-900"
+                    } focus:outline-none`}
+                  >
+                    Upload New File
+                  </button>
+                </div>
+              </div>
               {/* <button
                 onClick={handleDownloadPDF}
                 className={`mb-4 py-2 px-4 rounded bg-slate-600 text-white hover:bg-slate-700 focus:outline-none`}
@@ -745,143 +818,122 @@ if (gridFlag) {
                 Download Callouts
               </button> */}
               <div className="grid gap-4">
-                {parsedExcelData.map((item, index) => (
-                  <div
-                    key={index}
-                    className={`p-2 rounded ${
-                      darkMode
-                        ? "bg-custom-light"
-                        : "bg-gray-50 border-b border-gray-200"
-                    }`}
-                  >
+                {parsedExcelData.map((item, index) => {
+                  const calloutText =
+                    item.formattedCallout ??
+                    (isGPC
+                      ? formatGpcCallout({
+                          wlNumber: item.poleCount,
+                          headerLines: item.poleTag ? [item.poleTag] : [],
+                          bodyText: item.constructionNotesFormatted,
+                        })
+                      : formatLocCallout({
+                          poleCount: item.poleCount,
+                          poleTag: item.poleTag,
+                          bodyText: item.constructionNotesFormatted,
+                        }));
+
+                  return (
                     <div
+                      key={index}
                       className={`p-2 rounded ${
                         darkMode
                           ? "bg-custom-light"
                           : "bg-gray-50 border-b border-gray-200"
-                      } grid grid-cols-9 gap-4`}
+                      }`}
                     >
-                      <div className="col-span-2">
-                        <p>
-                          <strong>{isGPC ? "WL" : "Loc Number"}:</strong>{" "}
-                          {item.poleCount}
-                        </p>
-                        {item.gText?.trim() && (
-                          <div>
-                            <p className="mt-6 text-sm">Note To Crew:</p>
-                            <div
-                              onClick={() =>
-                                handleToCrewCopy(item.gText, index)
-                              }
-                              className={`mt-2 flex items-center justify-center px-3 py-2 rounded cursor-pointer select-text
+                      <div
+                        className={`p-2 rounded ${
+                          darkMode
+                            ? "bg-custom-light"
+                            : "bg-gray-50 border-b border-gray-200"
+                        } grid grid-cols-9 gap-4`}
+                      >
+                        <div className="col-span-2">
+                          <p>
+                            <strong>{isGPC ? "WL" : "Loc Number"}:</strong>{" "}
+                            {item.poleCount}
+                          </p>
+                          {item.gText?.trim() && (
+                            <div>
+                              <p className="mt-6 text-sm">Note To Crew:</p>
+                              <div
+                                onClick={() =>
+                                  handleToCrewCopy(item.gText, index)
+                                }
+                                className={`mt-2 flex items-center justify-center px-3 py-2 rounded cursor-pointer select-text
         ${darkMode ? "bg-custom-light text-white" : "bg-gray-100 text-gray-900"}
         border border-gray-700 hover:border-gray-300`}
-                            >
-                              {copiedToCrewIndex === index
-                                ? "Copied!"
-                                : item.gText.toUpperCase()}
+                              >
+                                {copiedToCrewIndex === index
+                                  ? "Copied!"
+                                  : item.gText.toUpperCase()}
+                              </div>
                             </div>
-                          </div>
-                        )}
-                        {item.hText?.trim() && (
-                          <div>
-                            <p className="mt-6 text-sm">Notes about location:</p>
-                            <div
-                              className={`mt-2 flex items-center justify-center px-3 py-2 rounded cursor-pointer select-text
+                          )}
+                          {item.hText?.trim() && (
+                            <div>
+                              <p className="mt-6 text-sm">Notes about location:</p>
+                              <div
+                                className={`mt-2 flex items-center justify-center px-3 py-2 rounded cursor-pointer select-text
         ${darkMode ? "bg-custom-light text-white" : "bg-gray-100 text-gray-900"}
         border border-gray-700 hover:border-gray-300`}
-                            >
-                              {item.hText}
-
+                              >
+                                {item.hText}
+                              </div>
                             </div>
-                          </div>
-                        )}
-                      </div>
-                      <p className="col-span-2"></p>
-                      <p className="col-span-3 whitespace-pre-wrap font-[Arial]">
-                        <strong>Callouts:</strong> <br />
-                        {(
-                          (isGPC
-                            ? `WL ${item.poleCount}${
-                                item.poleTag.trim() ? `\n${item.poleTag}` : ""
-                              }\n\n`
-                            : `LOC ${item.poleCount}${
-                                item.poleTag.trim() ? ` - ${item.poleTag}` : ""
-                              }\n\n`) + item.constructionNotesFormatted
-                        )
-                          .split("\n")
-                          .map((line, i) => (
+                          )}
+                        </div>
+                        <p className="col-span-2"></p>
+                        <p className="col-span-3 whitespace-pre-wrap font-[Arial]">
+                          <strong>Callouts:</strong> <br />
+                          {calloutText.split("\n").map((line, i) => (
                             <React.Fragment key={i}>
                               {line}
                               <br />
                             </React.Fragment>
                           ))}
-                      </p>
-                      <div className="col-span-2 flex flex-col items-center">
-                        <button
-                          onClick={() =>
-                            handleCopy(
-                              `${
-                                isGPC
-                                  ? `WL ${item.poleCount}${
-                                      item.poleTag.trim()
-                                        ? `\n${item.poleTag}`
-                                        : ""
-                                    }\n\n`
-                                  : `LOC ${item.poleCount}${
-                                      item.poleTag.trim()
-                                        ? ` - ${item.poleTag}`
-                                        : ""
-                                    }\n\n`
-                              }${item.constructionNotesFormatted}`,
-                              index,
-                            )
-                          }
-                          className={`py-2 my-auto px-12 rounded bg-slate-500 text-white hover:bg-slate-700 focus:outline-none`}
-                        >
-                          {copiedIndex === index ? "Copied!" : "Copy"}
-                        </button>
-                        {item.njunsNumber?.trim() && (
+                        </p>
+                        <div className="col-span-2 flex flex-col items-center">
                           <button
-                            onClick={() =>
-                              handleNjunsCopy(
-                                `NJUNS# ${item.njunsNumber.trim()}`,
-                                index,
-                              )
-                            }
-                            className="py-2 px-12 rounded bg-slate-600 text-white hover:bg-slate-700 focus:outline-none"
+                            onClick={() => handleCopy(calloutText, index)}
+                            className={`py-2 my-auto px-12 rounded bg-slate-500 text-white hover:bg-slate-700 focus:outline-none`}
                           >
-                            {copiedNjunsIndex === index ? "Copied!" : "NJUNS#"}
+                            {copiedIndex === index ? "Copied!" : "Copy"}
                           </button>
-                        )}
+                          {item.njunsNumber?.trim() && (
+                            <button
+                              onClick={() =>
+                                handleNjunsCopy(
+                                  `NJUNS# ${item.njunsNumber.trim()}`,
+                                  index,
+                                )
+                              }
+                              className="py-2 px-12 rounded bg-slate-600 text-white hover:bg-slate-700 focus:outline-none"
+                            >
+                              {copiedNjunsIndex === index ? "Copied!" : "NJUNS#"}
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )
         ) : (
           <div
             onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) =>
-              handleDrop(
-                e,
-                setParsedData,
-                setIsJsonUploaded,
-                setErrorMessage,
-                setJobNumber,
-                setExcelOutput,
-                setParsedExcelData,
-              )
-            }
+            onDrop={handleDrop}
+            onClick={() => fileInputRef.current?.click()}
             className={`w-full h-48 border-4 border-dashed ${
               darkMode
                 ? "border-gray-700 bg-custom-light"
                 : "border-gray-950 bg-white"
             } flex items-center justify-center text-center cursor-pointer hover:border-gray-500 transition duration-300`}
           >
-            Drop your JSON or XLSX file here
+            Drop your JSON or XLSX file here (or click to browse)
           </div>
         )}
       </main>
